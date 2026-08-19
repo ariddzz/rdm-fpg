@@ -83,7 +83,7 @@ Dashboard menampilkan informasi mengenai:
 
 Aplikasi menyediakan laporan hasil analisis dalam format **PDF** yang dapat digunakan sebagai dokumentasi hasil analisis.
 
-## Teknologi
+## Memakai library
 
 Aplikasi dikembangkan menggunakan:
 
@@ -95,55 +95,6 @@ Aplikasi dikembangkan menggunakan:
 * Scikit-learn
 * OpenPyXL
 * ReportLab
-
-## Struktur Project
-
-```text
-fp-growth-streamlit/
-│
-├── app.py
-├── requirements.txt
-├── head.jpg
-├── doro.jpeg
-└── README.md
-```
-
-## Menjalankan Secara Lokal
-
-Clone repository:
-
-```bash
-git clone 
-```
-
-Masuk ke folder project:
-
-```bash
-cd NAMA-REPOSITORY
-```
-
-Install dependency:
-
-```bash
-pip install -r requirements.txt
-```
-
-Jalankan aplikasi:
-
-```bash
-streamlit run app.py
-```
-
-## Deployment
-
-Aplikasi dapat di-deploy menggunakan **Streamlit Community Cloud** dengan menghubungkan repository GitHub yang berisi:
-
-```text
-app.py
-requirements.txt
-```
-
-File pendukung seperti `head.jpg` dan `doro.jpeg` juga perlu berada pada direktori yang sama apabila ingin mempertahankan tampilan aplikasi.
 
 ## Penggunaan
 
