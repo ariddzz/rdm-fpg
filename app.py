@@ -86,6 +86,7 @@ def standardize_columns(df):
     
     found_invoice = None
     found_item = None
+    found_date = None
     
     # 1. Look for exact case-insensitive matches first
     for c in df.columns:
@@ -94,10 +95,13 @@ def standardize_columns(df):
             found_invoice = c
         elif c_low == 'item':
             found_item = c
+        elif c_low in ['tanggal', 'date', 'tgl']:
+            found_date = c
             
     # 2. Look for close candidates if not found yet
     invoice_candidates = ['no_invoice', 'no. invoice', 'no.invoice', 'invoice', 'nomor invoice', 'no faktu', 'no. faktu', 'no faktur', 'no. faktur', 'faktur']
     item_candidates = ['produk', 'nama produk', 'nama barang', 'barang', 'items', 'nama_barang', 'nama_produk']
+    date_candidates = ['tanggal transaksi', 'tgl transaksi', 'tgl invoice', 'tanggal invoice', 'transaction date', 'inv date']
     
     if not found_invoice:
         for c in df.columns:
@@ -111,6 +115,13 @@ def standardize_columns(df):
             c_low = c.lower()
             if c_low in item_candidates:
                 found_item = c
+                break
+
+    if not found_date:
+        for c in df.columns:
+            c_low = c.lower()
+            if c_low in date_candidates:
+                found_date = c
                 break
                 
     # 3. Look for substring matches if still not found
@@ -127,6 +138,13 @@ def standardize_columns(df):
             if any(cand in c_low for cand in ['produk', 'barang', 'item']):
                 found_item = c
                 break
+
+    if not found_date:
+        for c in df.columns:
+            c_low = c.lower()
+            if any(cand in c_low for cand in ['tanggal', 'tgl', 'date']) and c != found_invoice and c != found_item:
+                found_date = c
+                break
                 
     # 4. Fallback to column indices if still missing
     if not found_invoice and len(df.columns) > 0:
@@ -142,8 +160,184 @@ def standardize_columns(df):
         rename_dict[found_invoice] = 'No Invoice'
     if found_item and found_item != found_invoice:
         rename_dict[found_item] = 'Item'
+    if found_date and found_date not in [found_invoice, found_item]:
+        rename_dict[found_date] = 'Tanggal'
         
     return df.rename(columns=rename_dict)
+
+def extract_row_date(row):
+    """Extract standard datetime.date object from row (via Tanggal column or No Invoice)"""
+    # 1. Direct Tanggal column check
+    if 'Tanggal' in row and pd.notna(row['Tanggal']):
+        try:
+            val = row['Tanggal']
+            if isinstance(val, (datetime.date, datetime.datetime)):
+                return val.date() if isinstance(val, datetime.datetime) else val
+            ts = pd.to_datetime(val, dayfirst=True, errors='coerce')
+            if pd.notna(ts):
+                return ts.date()
+        except Exception:
+            pass
+
+    # 2. Extract from No Invoice
+    inv_str = str(row.get('No Invoice', '')).strip()
+    if not inv_str or inv_str.upper() == 'NAN':
+        return None
+
+    clean_str = inv_str.replace('/', ' ').replace('-', ' ').replace('_', ' ').replace('.', ' ')
+    parts = [p.strip() for p in clean_str.split() if p.strip()]
+    if not parts:
+        return None
+
+    roman_map = {
+        'I': 1, 'II': 2, 'III': 3, 'IV': 4, 'V': 5, 'VI': 6,
+        'VII': 7, 'VIII': 8, 'IX': 9, 'X': 10, 'XI': 11, 'XII': 12
+    }
+
+    month = None
+    for p in parts:
+        p_upper = p.upper()
+        if p_upper in roman_map:
+            month = roman_map[p_upper]
+            break
+
+    year = None
+    for p in reversed(parts):
+        p_upper = p.upper()
+        if p_upper in roman_map:
+            continue
+        if p.isdigit():
+            val = int(p)
+            if len(p) == 2:
+                year = 2000 + val
+                break
+            elif len(p) == 4 and 1990 <= val <= 2100:
+                year = val
+                break
+
+    if year is None:
+        for p in parts:
+            if p.isdigit():
+                val = int(p)
+                if len(p) == 2:
+                    year = 2000 + val
+                elif len(p) == 4 and 1990 <= val <= 2100:
+                    year = val
+
+    day = None
+    if month is not None and year is not None:
+        for p in parts:
+            if p.isdigit():
+                val = int(p)
+                if val != year and val != (year - 2000) and 1 <= val <= 31 and day is None:
+                    day = val
+                    break
+        try:
+            return datetime.date(year, month, day if day else 1)
+        except Exception:
+            return datetime.date(year, month, 1)
+
+    digits = [int(p) for p in parts if p.isdigit()]
+    if year is not None:
+        remaining = [d for d in digits if d != year and d != (year - 2000)]
+        if len(remaining) >= 2:
+            d1, d2 = remaining[0], remaining[1]
+            if 1 <= d1 <= 31 and 1 <= d2 <= 12:
+                try:
+                    return datetime.date(year, d2, d1)
+                except Exception:
+                    pass
+            elif 1 <= d1 <= 12 and 1 <= d2 <= 31:
+                try:
+                    return datetime.date(year, d1, d2)
+                except Exception:
+                    pass
+        elif len(remaining) == 1:
+            d1 = remaining[0]
+            if 1 <= d1 <= 12:
+                try:
+                    return datetime.date(year, d1, 1)
+                except Exception:
+                    pass
+
+    return None
+
+def run_fpgrowth_algorithm(df_subset, delimiter='+', min_support=0.01, min_confidence=0.30):
+    """Run FP-Growth on a subset of data with given delimiter and thresholds"""
+    try:
+        df_clean = df_subset[['No Invoice', 'Item']].dropna()
+        df_clean['No Invoice'] = df_clean['No Invoice'].astype(str).str.strip()
+        df_clean['Item'] = df_clean['Item'].astype(str).str.strip().str.upper()
+        
+        # Check delimiter presence or auto-detect
+        if not df_clean['Item'].str.contains(delimiter, regex=False).any():
+            auto_d = auto_detect_delimiter(df_clean['Item'])
+            if df_clean['Item'].str.contains(auto_d, regex=False).any():
+                delimiter = auto_d
+
+        df_clean['Item'] = df_clean['Item'].str.split(delimiter, regex=False)
+        df_exploded = df_clean.explode('Item')
+        df_exploded['Item'] = df_exploded['Item'].astype(str).str.strip()
+        df_exploded = df_exploded[(df_exploded['Item'] != '') & (df_exploded['Item'].str.upper() != 'NAN')]
+        df_exploded = df_exploded.drop_duplicates(subset=['No Invoice', 'Item'])
+        
+        invoice_item_counts = df_exploded.groupby('No Invoice')['Item'].nunique()
+        multi_invoices = invoice_item_counts[invoice_item_counts > 1].index
+        single_invoices = invoice_item_counts[invoice_item_counts == 1].index
+        
+        total_uniques = len(invoice_item_counts)
+        multi_uniques = len(multi_invoices)
+        single_uniques = len(single_invoices)
+        
+        df_multi = df_exploded[df_exploded['No Invoice'].isin(multi_invoices)].copy()
+        total_variations = df_multi['Item'].nunique() if len(df_multi) > 0 else 0
+        
+        frequent_itemsets = pd.DataFrame()
+        rules_df = pd.DataFrame()
+        
+        if multi_uniques > 0:
+            normalized_data = df_multi.groupby('No Invoice')['Item'].apply(list).reset_index()
+            mlb = MultiLabelBinarizer()
+            encoded = mlb.fit_transform(normalized_data['Item'])
+            encoded_df = pd.DataFrame(encoded, columns=mlb.classes_)
+            final_data = pd.concat([normalized_data[['No Invoice']], encoded_df], axis=1)
+            
+            X = final_data.drop(columns=['No Invoice']).astype(bool)
+            frequent_itemsets = fpgrowth(X, min_support=min_support, use_colnames=True)
+            
+            if len(frequent_itemsets) > 0:
+                try:
+                    raw_rules = association_rules(frequent_itemsets, metric="confidence", min_threshold=min_confidence)
+                    if len(raw_rules) > 0:
+                        for col in ['support', 'confidence', 'lift']:
+                            if col in raw_rules.columns:
+                                raw_rules[col] = pd.to_numeric(raw_rules[col], errors='coerce')
+                        raw_rules = raw_rules.replace([np.inf, -np.inf], np.nan)
+                        raw_rules = raw_rules.dropna(subset=['support', 'confidence', 'lift', 'antecedents', 'consequents'])
+                        raw_rules = raw_rules[raw_rules['antecedents'].apply(lambda x: len(x) > 0 if isinstance(x, (set, frozenset, list)) else False)]
+                        raw_rules = raw_rules[raw_rules['consequents'].apply(lambda x: len(x) > 0 if isinstance(x, (set, frozenset, list)) else False)]
+                        
+                        rules_df = raw_rules[raw_rules['lift'] > 1].copy()
+                        rules_df = rules_df.sort_values(
+                            by=['lift', 'confidence', 'support'],
+                            ascending=[False, False, False]
+                        ).reset_index(drop=True)
+                except Exception:
+                    rules_df = pd.DataFrame()
+        else:
+            final_data = pd.DataFrame()
+                    
+        return {
+            'rules_df': rules_df,
+            'frequent_itemsets': frequent_itemsets,
+            'total_uniques': total_uniques,
+            'multi_uniques': multi_uniques,
+            'single_uniques': single_uniques,
+            'total_variations': total_variations,
+            'final_data': final_data if multi_uniques > 0 else pd.DataFrame()
+        }
+    except Exception:
+        return None
 
 def render_delimiter_selector(key_prefix, help_text="Tentukan simbol/karakter yang digunakan untuk memisahkan beberapa produk dalam satu sel invoice."):
     col_sel, col_cust = st.columns([2, 2])
@@ -1695,41 +1889,58 @@ with st.sidebar:
     )
     st.divider()
     
-    # Sidebar Parameters (Displayed below navigation if Analisis FP-Growth is selected)
-    if menu == " Analisis FP-Growth":
-        st.markdown("###  Pengaturan Model FP-Growth")
-        st.markdown("<p style='font-size:0.85rem; color:#475569;'>Atur kriteria statistik secara manual di bawah ini untuk mencari pola keterkaitan produk:</p>", unsafe_allow_html=True)
-        
-        min_support = st.number_input(
-            "Minimum Support (Persentase Kemunculan)",
-            min_value=0.001,
-            max_value=0.500,
-            value=0.010,
-            step=0.001,
-            format="%.3f",
-            help="Proporsi kemunculan produk dalam seluruh transaksi. Contoh: 0.010 berarti produk harus muncul minimal di 1% dari total transaksi."
-        )
-        
-        min_confidence = st.number_input(
-            "Minimum Confidence (Akurasi Hubungan)",
-            min_value=0.10,
-            max_value=1.00,
-            value=0.30,
-            step=0.05,
-            format="%.2f",
-            help="Tingkat keyakinan/keakuratan hubungan sebab-akibat. Contoh: 0.30 berarti minimal 30% keakuratan."
-        )
+    # Sidebar Parameters (Unified for both Dashboard and Analisis FP-Growth)
+    st.markdown("###  Pengaturan Model FP-Growth")
+    st.markdown("<p style='font-size:0.85rem; color:#475569;'>Atur kriteria statistik dan parameter pemisah item di bawah ini (tersinkronisasi ke seluruh analisis):</p>", unsafe_allow_html=True)
+    
+    min_support = st.number_input(
+        "Minimum Support (Persentase Kemunculan)",
+        min_value=0.001,
+        max_value=0.500,
+        value=0.010,
+        step=0.001,
+        format="%.3f",
+        help="Proporsi kemunculan produk dalam seluruh transaksi. Contoh: 0.010 berarti produk harus muncul minimal di 1% dari total transaksi."
+    )
+    
+    min_confidence = st.number_input(
+        "Minimum Confidence (Akurasi Hubungan)",
+        min_value=0.10,
+        max_value=1.00,
+        value=0.30,
+        step=0.05,
+        format="%.2f",
+        help="Tingkat keyakinan/keakuratan hubungan sebab-akibat. Contoh: 0.30 berarti minimal 30% keakuratan."
+    )
 
-        st.info("""
-         **Kamus Istilah Sederhana:**
-        - **Support**: Seberapa populer produk atau kombinasi tersebut di seluruh transaksi.
-        - **Confidence**: Seberapa sering produk kedua dibeli saat pelanggan membeli produk pertama.
-        - **Lift Ratio**: Kekuatan hubungan. Nilai di atas 1 menunjukkan hubungan sebab-akibat yang kuat dan positif.
-        """)
-        st.divider()
+    sidebar_delim_choice = st.selectbox(
+        "Karakter Pemisah Item (Delimiter):",
+        options=["Plus (+)", "Koma (,)", "Titik Koma (;)", "Titik Tengah (·)", "Garis Miring (/)", "Kustom (Input Manual)"],
+        index=0,
+        help="Simbol/karakter pemisah beberapa nama produk dalam satu transaksi/invoice."
+    )
+    
+    if sidebar_delim_choice == "Plus (+)":
+        selected_delim = "+"
+    elif sidebar_delim_choice == "Koma (,)":
+        selected_delim = ","
+    elif sidebar_delim_choice == "Titik Koma (;)":
+        selected_delim = ";"
+    elif sidebar_delim_choice == "Titik Tengah (·)":
+        selected_delim = "·"
+    elif sidebar_delim_choice == "Garis Miring (/)":
+        selected_delim = "/"
     else:
-        min_support = 0.010
-        min_confidence = 0.30
+        custom_val = st.text_input("Karakter Pemisah Kustom:", value="+", max_chars=3, help="Ketik simbol pemisah kustom (misal: / atau |)")
+        selected_delim = custom_val if custom_val else "+"
+
+    with st.expander("ℹ️ Kamus Istilah Parameter"):
+        st.markdown("""
+        - **Support**: Seberapa sering produk/kombinasi muncul dalam total transaksi.
+        - **Confidence**: Kepastian produk B dibeli saat produk A dibeli.
+        - **Lift Ratio**: Kekuatan asosiasi. Nilai di atas 1 menandakan hubungan keterkaitan positif yang kuat.
+        """)
+    st.divider()
     
     # Logout action button placed strictly at the bottom
     st.markdown("###  Akses Akun")
@@ -2262,7 +2473,7 @@ if files_to_process:
             # 2. Charts
             chart_col1, chart_col2 = st.columns(2)
             with chart_col1:
-                st.write(" **Tren Jumlah Transaksi per Bulan**")
+                st.write(" **Tren Jumlah Transaksi per Bulan berdasarkan No Invoice**")
                 if not valid_dates_group.empty:
                     trend_data = valid_dates_group.groupby(['Tahun', 'Bulan_Num', 'Periode'])['No Invoice'].nunique().reset_index()
                     trend_data = trend_data.sort_values(by=['Tahun', 'Bulan_Num'])
@@ -2330,6 +2541,527 @@ if files_to_process:
                     )
             
 
+
+            # --- FITUR ANALISIS FP-GROWTH PERIODIK DI DASHBOARD ---
+            st.markdown("""
+            <div class="crisp-section" style="border-left-color: #3B82F6; margin-top: 1.5rem;">
+                <h3 style="margin-bottom: 4px; color: #1E293B;">🔍 Analisis Pola FP-Growth Berdasarkan Periode Waktu</h3>
+                <p style="color:#64748B; margin: 0; font-size:0.9rem;">
+                    Eksplorasi aturan asosiasi produk dan rekomendasi produksi untuk periode transaksi tertentu. Parameter pemodelan (Support, Confidence, dan Delimiter) tersinkronisasi otomatis langsung dengan panel pengaturan di sidebar sebelah kiri.
+                </p>
+            </div>
+            """, unsafe_allow_html=True)
+
+            # Parameter status badge
+            st.markdown(f"""
+            <div style="background-color:#F8FAFC; border:1px solid #E2E8F0; border-radius:10px; padding:10px 16px; margin-bottom:16px; font-size:0.84rem; color:#475569; display:flex; flex-wrap:wrap; gap:16px; align-items:center;">
+                <div><strong style="color:#1E293B;">⚡ Parameter Sidebar Aktif:</strong></div>
+                <div>Min. Support: <span style="background:#EFF6FF; color:#2563EB; font-weight:600; padding:2px 8px; border-radius:6px;">{min_support:.3f} ({min_support*100:.1f}%)</span></div>
+                <div>Min. Confidence: <span style="background:#ECFDF5; color:#059669; font-weight:600; padding:2px 8px; border-radius:6px;">{min_confidence:.2f} ({min_confidence*100:.0f}%)</span></div>
+                <div>Pemisah Item: <span style="background:#FDF2F8; color:#DB2777; font-weight:600; padding:2px 8px; border-radius:6px;">'{selected_delim}'</span></div>
+            </div>
+            """, unsafe_allow_html=True)
+
+            # Pre-parse dates and periods for all rows in df_raw
+            df_dash_fpg = df_raw.copy()
+            
+            parsed_dates_list = []
+            dash_months = []
+            dash_years = []
+            dash_month_names = {
+                1: "Januari", 2: "Februari", 3: "Maret", 4: "April", 5: "Mei", 6: "Juni",
+                7: "Juli", 8: "Agustus", 9: "September", 10: "Oktober", 11: "November", 12: "Desember"
+            }
+            
+            for idx, row in df_dash_fpg.iterrows():
+                dt = extract_row_date(row)
+                parsed_dates_list.append(dt)
+                if dt is not None:
+                    dash_months.append(dt.month)
+                    dash_years.append(dt.year)
+                else:
+                    m_inv, y_inv = parse_invoice_date(str(row.get('No Invoice', '')))
+                    dash_months.append(m_inv)
+                    dash_years.append(y_inv)
+
+            df_dash_fpg['Parsed_Date'] = parsed_dates_list
+            df_dash_fpg['Bulan_Num'] = dash_months
+            df_dash_fpg['Tahun'] = dash_years
+            df_dash_fpg['Bulan_Label'] = df_dash_fpg['Bulan_Num'].map(dash_month_names).fillna("Lain-lain")
+            df_dash_fpg['Tahun_Label'] = df_dash_fpg['Tahun'].apply(lambda x: f"{int(x)}" if pd.notna(x) and isinstance(x, (int, float)) else "Lain-lain")
+
+            def compute_dash_period_str(r):
+                b = r['Bulan_Label']
+                t = r['Tahun_Label']
+                if b == "Lain-lain" or t == "Lain-lain":
+                    return "Tidak Terdeteksi"
+                return f"{b} {t}"
+
+            df_dash_fpg['Periode'] = df_dash_fpg.apply(compute_dash_period_str, axis=1)
+
+            # Extract min and max valid dates from dataset
+            valid_dates_series = [d for d in parsed_dates_list if d is not None]
+            if valid_dates_series:
+                dataset_min_date = min(valid_dates_series)
+                dataset_max_date = max(valid_dates_series)
+            else:
+                dataset_min_date = datetime.date(2025, 1, 1)
+                dataset_max_date = datetime.date(2025, 12, 31)
+
+            # Extract sorted list of available months
+            valid_months_df = df_dash_fpg[(df_dash_fpg['Bulan_Num'].notna()) & (df_dash_fpg['Tahun'].notna()) & (df_dash_fpg['Tahun'] != "Lain-lain")]
+            if not valid_months_df.empty:
+                sorted_dash_months = valid_months_df.groupby(['Tahun', 'Bulan_Num', 'Periode']).size().reset_index()
+                sorted_dash_months = sorted_dash_months.sort_values(by=['Tahun', 'Bulan_Num'])
+                available_months_list = sorted_dash_months['Periode'].unique().tolist()
+            else:
+                available_months_list = [p for p in df_dash_fpg['Periode'].unique() if p != "Tidak Terdeteksi"]
+
+            # Helper function to render FP-Growth results block matching the main FP-Growth page structure
+            def display_periodic_fpg_results(df_subset, period_label, key_suffix):
+                fpg_data = run_fpgrowth_algorithm(
+                    df_subset,
+                    delimiter=selected_delim,
+                    min_support=min_support,
+                    min_confidence=min_confidence
+                )
+                
+                if fpg_data is None:
+                    st.error("Terjadi kesalahan saat memproses algoritma FP-Growth untuk periode ini.")
+                    return
+
+                p_rules = fpg_data['rules_df']
+                p_itemsets = fpg_data['frequent_itemsets']
+                p_total = fpg_data['total_uniques']
+                p_multi = fpg_data['multi_uniques']
+                p_single = fpg_data['single_uniques']
+                p_var = fpg_data['total_variations']
+                p_final_data = fpg_data.get('final_data', pd.DataFrame())
+
+                # Step 1: Preparation Summary Metrics Cards (Matching Analisis FP-Growth)
+                st.markdown('<div class="crisp-section" style="border-left-color: #10B981; margin-top: 1rem;">'
+                            '<h3> Data Preparation & Data Transformation</h3>'
+                            f'<p style="color:#64748B; margin: 4px 0 0 0; font-size:0.9rem;">Ringkasan transformasi data transaksi untuk periode: <strong>{period_label}</strong>.</p></div>', unsafe_allow_html=True)
+                
+                s_col1, s_col2, s_col3, s_col4 = st.columns(4)
+                with s_col1:
+                    st.markdown(f"""
+                    <div class="metrics-card">
+                        <h4 style="color:#475569;margin-bottom:2px;font-size:0.85rem;font-weight:600;">Total Transaksi Unik</h4>
+                        <p style="font-size:1.8rem;font-weight:800;color:#1E3A8A;margin:0;">{p_total:,}</p>
+                    </div>
+                    """, unsafe_allow_html=True)
+                with s_col2:
+                    st.markdown(f"""
+                    <div class="metrics-card">
+                        <h4 style="color:#475569;margin-bottom:2px;font-size:0.85rem;font-weight:600;">Satu Jenis Item</h4>
+                        <p style="font-size:1.8rem;font-weight:800;color:#EA580C;margin:0;">{p_single:,}</p>
+                        <span style="font-size:0.75rem;color:#94A3B8;">(Diabaikan dalam kombinasi)</span>
+                    </div>
+                    """, unsafe_allow_html=True)
+                with s_col3:
+                    pct_multi_val = (p_multi / p_total * 100) if p_total > 0 else 0
+                    st.markdown(f"""
+                    <div class="metrics-card">
+                        <h4 style="color:#475569;margin-bottom:2px;font-size:0.85rem;font-weight:600;">Multiproduk (Dianalisis)</h4>
+                        <p style="font-size:1.8rem;font-weight:800;color:#16A34A;margin:0;">{p_multi:,}</p>
+                        <span style="font-size:0.75rem;color:#94A3B8;">({pct_multi_val:.1f}% dari total data)</span>
+                    </div>
+                    """, unsafe_allow_html=True)
+                with s_col4:
+                    st.markdown(f"""
+                    <div class="metrics-card">
+                        <h4 style="color:#475569;margin-bottom:2px;font-size:0.85rem;font-weight:600;">Variasi Produk</h4>
+                        <p style="font-size:1.8rem;font-weight:800;color:#8B5CF6;margin:0;">{p_var:,}</p>
+                        <span style="font-size:0.75rem;color:#94A3B8;">Jenis Item Unik</span>
+                    </div>
+                    """, unsafe_allow_html=True)
+
+                if not p_final_data.empty:
+                    with st.expander(f" Pratinjau Teknis: Matriks Boolean One-Hot Encoding ({period_label})"):
+                        st.markdown("""
+                        <div style="background-color:#FFFFFF; border:1px solid #E2E8F0; padding:12px 16px; border-radius:10px; margin-bottom:15px; font-size:0.85rem; color:#475569; line-height:1.5;">
+                             <strong>Informasi Pendukung Teknis:</strong><br>
+                            Sebelum algoritma <strong>FP-Growth</strong> menganalisis kombinasi produk, sistem mengubah transaksi periode ini menjadi matriks biner untuk komputasi relasi yang cepat dan akurat.
+                        </div>
+                        """, unsafe_allow_html=True)
+                        st.dataframe(p_final_data.head(5), use_container_width=True)
+                        st.caption(f"Dimensi matriks biner periode ini: {p_final_data.shape[0]} transaksi × {p_final_data.shape[1] - 1} item.")
+
+                # PDF Export Block (Matching Analisis FP-Growth)
+                st.markdown('<div style="background-color:#F0FDF4; border:1px solid #BBF7D0; padding:1rem; border-radius:10px; margin-top:1.2rem; margin-bottom:1rem; display:flex; justify-content:space-between; align-items:center;">'
+                            f'<div><strong style="color:#166534;"> Simpan Hasil Pemodelan Periode: {period_label}</strong><br>'
+                            '<span style="font-size:0.85rem; color:#14532D;">Unduh dokumen analisis lengkap berisi produk signifikan, frekuensi produk, support, confidence, dan rekomendasi produksi.</span></div>'
+                            '</div>', unsafe_allow_html=True)
+
+                p_report_pdf = generate_report_pdf(
+                    df_subset,
+                    total_uniques=p_total,
+                    single_uniques=p_single,
+                    multi_uniques=p_multi,
+                    rules_df=p_rules,
+                    frequent_itemsets=p_itemsets,
+                    min_support=min_support,
+                    min_confidence=min_confidence,
+                    total_variations=p_var,
+                    selected_period=f"Dashboard ({period_label})"
+                )
+                clean_fn = "".join(c if c.isalnum() else "_" for c in period_label)
+                st.download_button(
+                    label=f" Simpan Dokumen Analisis Pola Transaksi (.pdf)",
+                    data=p_report_pdf,
+                    file_name=f"Laporan_Hasil_Analisis_Pola_FP_Growth_Dashboard_{clean_fn}.pdf",
+                    mime="application/pdf",
+                    use_container_width=True,
+                    key=f"dl_pdf_{key_suffix}",
+                    help=f"Klik untuk mengunduh dokumen laporan PDF resmi analisis periode {period_label}."
+                )
+
+                # The 3 Primary Subtabs matching Analisis FP-Growth structure exactly
+                tab_summary, tab_frequent, tab_planning = st.tabs([
+                    " Produk Signifikan",
+                    " Frekuensi Produk & Kombinasi Terlaris",
+                    " Rekomendasi Perencanaan Produksi"
+                ])
+
+                # SUBTAB 1: Produk Signifikan
+                with tab_summary:
+                    st.subheader(f"Aturan Asosiasi Penjualan (Produk Signifikan) - {period_label}")
+                    
+                    if len(p_rules) == 0:
+                        st.markdown(f"""
+                        <div style="background-color: #FEF3C7; border-left: 4px solid #D97706; padding: 16px; border-radius: 10px; margin-bottom: 20px;">
+                            <strong style="color: #92400E; font-size: 1.05rem; display: block; margin-bottom: 8px;"> Tidak ditemukan kombinasi produk pada periode {period_label}.</strong>
+                            <strong style="color: #B45309; font-size: 0.92rem; display: block; margin-bottom: 4px;">Kemungkinan penyebab:</strong>
+                            <ul style="margin: 0 0 12px 0; padding-left: 20px; font-size: 0.88rem; color: #B45309; line-height: 1.5;">
+                                <li>Nilai minimum support terlalu tinggi ({min_support*100:.1f}%).</li>
+                                <li>Nilai minimum confidence terlalu tinggi ({min_confidence*100:.0f}%).</li>
+                                <li>Data transaksi pada periode ini tidak memiliki pola kombinasi yang memenuhi parameter tersebut.</li>
+                            </ul>
+                            <strong style="color: #B45309; font-size: 0.92rem; display: block; margin-bottom: 4px;">Saran:</strong>
+                            <span style="font-size: 0.88rem; color: #92400E;">Turunkan nilai support atau confidence pada panel sidebar sebelah kiri untuk mendeteksi pola yang lebih luas.</span>
+                        </div>
+                        """, unsafe_allow_html=True)
+                    else:
+                        # Best rule (highest lift)
+                        best_rule = p_rules.sort_values(by=['lift', 'confidence', 'support'], ascending=[False, False, False]).iloc[0]
+                        ant_best = ", ".join(sorted(list(best_rule['antecedents']))) if isinstance(best_rule['antecedents'], (set, frozenset, list)) else str(best_rule['antecedents'])
+                        con_best = ", ".join(sorted(list(best_rule['consequents']))) if isinstance(best_rule['consequents'], (set, frozenset, list)) else str(best_rule['consequents'])
+                        conf_best = best_rule['confidence'] * 100
+                        lift_best = best_rule['lift']
+
+                        st.markdown(f"""
+                        <div style="background-color:#EFF6FF; border:1px solid #BFDBFE; border-left:4px solid #2563EB; padding:16px; border-radius:12px; margin-bottom:20px;">
+                            <h4 style="color:#1E3A8A; margin-top:0; margin-bottom:8px; font-size:0.95rem; font-weight:700;"> Kesimpulan Analisis Pola Hubungan Produk ({period_label})</h4>
+                            <p style="font-size:0.88rem; color:#1E40AF; line-height:1.6; margin-bottom:0;">
+                                Berdasarkan hasil analisis FP-Growth pada periode <strong>{period_label}</strong>, ditemukan <strong>{len(p_rules)} pola</strong> pembelian produk yang memiliki hubungan kuat. Pola terkuat menunjukkan bahwa pelanggan yang membeli <strong>{ant_best}</strong> selalu membeli <strong>{con_best}</strong> pada transaksi yang sama (<strong>{conf_best:.2f}%</strong>). Hubungan kedua produk juga sangat kuat (Lift: <strong>{lift_best:.3f}</strong>), sehingga dapat dijadikan acuan dalam perencanaan produksi maupun rekomendasi penjualan.
+                            </p>
+                        </div>
+                        """, unsafe_allow_html=True)
+
+                        # Clean lists for display
+                        disp_rules = p_rules.copy()
+                        disp_rules['antecedents'] = disp_rules['antecedents'].apply(lambda x: ", ".join(sorted(list(x))) if isinstance(x, (set, frozenset, list)) else str(x))
+                        disp_rules['consequents'] = disp_rules['consequents'].apply(lambda x: ", ".join(sorted(list(x))) if isinstance(x, (set, frozenset, list)) else str(x))
+                        disp_rules = disp_rules.sort_values(by=['lift', 'confidence', 'support'], ascending=[False, False, False])
+
+                        formatted_rules = disp_rules[['antecedents', 'consequents', 'support', 'confidence', 'lift']].rename(columns={
+                            'antecedents': 'Jika Membeli (Antecedent)',
+                            'consequents': 'Maka Juga Membeli (Consequent)',
+                            'support': 'Support (%)',
+                            'confidence': 'Confidence (%)',
+                            'lift': 'Lift (Kekuatan Relasi)'
+                        })
+                        formatted_rules['Support (%)'] = formatted_rules['Support (%)'] * 100
+                        formatted_rules['Confidence (%)'] = formatted_rules['Confidence (%)'] * 100
+
+                        st.dataframe(
+                            formatted_rules.style.format({
+                                "Support (%)": "{:.2f}%",
+                                "Confidence (%)": "{:.2f}%",
+                                "Lift (Kekuatan Relasi)": "{:.3f}"
+                            }),
+                            use_container_width=True
+                        )
+                        st.info(f" Menampilkan **{len(formatted_rules)}** aturan keterkaitan produk terpilih dengan kriteria kekuatan relasi (Lift) > 1 pada periode **{period_label}**.")
+
+                        st.write("#####  Penjelasan Setiap Pola Hubungan (Baris Tabel di Atas):")
+                        search_exp = st.text_input(
+                            "Cari Nama Produk pada Penjelasan Pola Hubungan:",
+                            "",
+                            key=f"search_exp_key_{key_suffix}",
+                            help="Ketik nama produk untuk menyaring penjelasan pola hubungan."
+                        )
+
+                        filtered_exp_rules = []
+                        for idx_r, row_r in disp_rules.reset_index(drop=True).iterrows():
+                            ant_list = str(row_r['antecedents'])
+                            con_list = str(row_r['consequents'])
+                            if search_exp:
+                                s_term = search_exp.strip().upper()
+                                if s_term not in ant_list.upper() and s_term not in con_list.upper():
+                                    continue
+                            filtered_exp_rules.append((idx_r, row_r, ant_list, con_list))
+
+                        if len(filtered_exp_rules) == 0:
+                            st.info(f" Tidak ditemukan pola hubungan yang cocok dengan kata kunci pencarian: **'{search_exp}'**.")
+                        else:
+                            for idx_r, row_r, ant_list, con_list in filtered_exp_rules:
+                                supp_pct = row_r['support'] * 100
+                                conf_pct = row_r['confidence'] * 100
+                                freq_val = int(round(row_r['support'] * p_multi)) if p_multi > 0 else 0
+
+                                st.markdown(f"""
+                                <div style="background-color: #FFFFFF; border: 1px solid #E2E8F0; padding: 14px 16px; border-radius: 10px; margin-bottom: 14px;">
+                                    <strong style="color: #1E3A8A; font-size: 0.95rem; display: block; margin-bottom: 6px;"> Pola Hubungan #{idx_r+1}</strong>
+                                    <div style="font-size: 1.05rem; font-weight: 700; color: #0F766E; margin-bottom: 10px;">
+                                        {ant_list} &rarr; {con_list}
+                                    </div>
+                                    <p style="font-size: 0.88rem; color: #334155; line-height: 1.6; margin: 0;">
+                                        artinya <strong>{conf_pct:.2f}%</strong> pelanggan yang membeli <strong>{ant_list}</strong> juga membeli <strong>{con_list}</strong>. Kombinasi ini muncul pada <strong>{freq_val:,} transaksi</strong> (<strong>{supp_pct:.2f}%</strong> dari seluruh transaksi multiproduk periode ini). Hubungan kedua produk sangat kuat, sehingga dapat dijadikan rekomendasi untuk perencanaan produksi maupun penawaran produk secara bersamaan.
+                                    </p>
+                                </div>
+                                """, unsafe_allow_html=True)
+
+                # SUBTAB 2: Frekuensi Produk & Kombinasi Terlaris
+                with tab_frequent:
+                    st.subheader(f"Frekuensi Transaksi Item ({period_label})")
+                    
+                    if len(p_itemsets) == 0:
+                        st.info("Tidak ada frequent itemsets yang memenuhi kriteria min_support pada periode ini.")
+                    else:
+                        single_items = p_itemsets[p_itemsets['itemsets'].apply(lambda x: len(x) == 1)].copy()
+                        single_items['Item'] = single_items['itemsets'].apply(lambda x: list(x)[0])
+                        single_items = single_items.sort_values(by='support', ascending=False)
+
+                        combo_items = p_itemsets[p_itemsets['itemsets'].apply(lambda x: len(x) > 1)].copy()
+                        combo_items['Kombinasi Produk'] = combo_items['itemsets'].apply(lambda x: " + ".join(sorted(list(x))) if isinstance(x, (set, frozenset, list)) else str(x))
+                        combo_items = combo_items.sort_values(by='support', ascending=False)
+
+                        col_f1, col_f2 = st.columns(2)
+
+                        with col_f1:
+                            st.write(" **Produk Tunggal Terpopuler (Sering Dibeli)**")
+                            if len(single_items) == 0:
+                                st.write("Tidak ada item tunggal di atas ambang batas support.")
+                            else:
+                                single_items['No.'] = range(1, len(single_items) + 1)
+                                single_items['Jumlah Transaksi (Kali)'] = (single_items['support'] * p_multi).round().astype(int)
+                                single_items['Persentase Populer (Support)'] = single_items['support'] * 100
+
+                                disp_single_df = single_items[['No.', 'Item', 'Jumlah Transaksi (Kali)', 'Persentase Populer (Support)']].rename(columns={
+                                    'Item': 'Nama Produk Tunggal'
+                                })
+
+                                st.dataframe(
+                                    disp_single_df.style.format({
+                                        "Jumlah Transaksi (Kali)": "{:,} kali",
+                                        "Persentase Populer (Support)": "{:.2f}%"
+                                    }).background_gradient(cmap="Blues", subset=["Jumlah Transaksi (Kali)"]),
+                                    use_container_width=True,
+                                    hide_index=True
+                                )
+
+                        with col_f2:
+                            st.write(" **Kombinasi Produk yang Sering Dibeli Bersama**")
+                            if len(combo_items) == 0:
+                                st.write("Tidak ada kombinasi item (panjang > 1) di atas ambang batas support.")
+                            else:
+                                combo_items['No.'] = range(1, len(combo_items) + 1)
+                                combo_items['Jumlah Transaksi (Kali)'] = (combo_items['support'] * p_multi).round().astype(int)
+                                combo_items['Persentase Populer (Support)'] = combo_items['support'] * 100
+
+                                disp_combo_df = combo_items[['No.', 'Kombinasi Produk', 'Jumlah Transaksi (Kali)', 'Persentase Populer (Support)']]
+
+                                st.dataframe(
+                                    disp_combo_df.style.format({
+                                        "Jumlah Transaksi (Kali)": "{:,} kali",
+                                        "Persentase Populer (Support)": "{:.2f}%"
+                                    }).background_gradient(cmap="Oranges", subset=["Jumlah Transaksi (Kali)"]),
+                                    use_container_width=True,
+                                    hide_index=True
+                                )
+
+                # SUBTAB 3: Rekomendasi Perencanaan Produksi
+                with tab_planning:
+                    st.subheader(f" Rekomendasi Kerja Tim Operasional & Jadwal Produksi ({period_label})")
+                    st.write(f"Formulasi keputusan perencanaan berdasarkan asosiasi pada periode **{period_label}**. Jika Anda memproduksi jenis barang A (atau sekelompok barang), sangat disarankan secara operasional untuk sekaligus menyusun persiapan atau memproduksi barang B untuk menjaga stok gudang atau efisiensi produksi.")
+
+                    if len(p_rules) == 0:
+                        st.markdown(f"""
+                        <div style="background-color: #FEF3C7; border-left: 4px solid #D97706; padding: 16px; border-radius: 10px; margin-bottom: 20px;">
+                            <strong style="color: #92400E; font-size: 1.05rem; display: block; margin-bottom: 8px;"> Tidak ditemukan kombinasi produk untuk rekomendasi perencanaan pada periode {period_label}.</strong>
+                            <strong style="color: #B45309; font-size: 0.92rem; display: block; margin-bottom: 4px;">Kemungkinan penyebab:</strong>
+                            <ul style="margin: 0 0 12px 0; padding-left: 20px; font-size: 0.88rem; color: #B45309; line-height: 1.5;">
+                                <li>Nilai minimum support terlalu tinggi ({min_support*100:.1f}%).</li>
+                                <li>Nilai minimum confidence terlalu tinggi ({min_confidence*100:.0f}%).</li>
+                                <li>Data transaksi pada periode ini tidak memiliki pola yang memenuhi parameter tersebut.</li>
+                            </ul>
+                            <strong style="color: #B45309; font-size: 0.92rem; display: block; margin-bottom: 4px;">Saran:</strong>
+                            <span style="font-size: 0.88rem; color: #92400E;">Turunkan nilai support atau confidence pada panel sidebar sebelah kiri untuk mendeteksi rekomendasi yang lebih luas.</span>
+                        </div>
+                        """, unsafe_allow_html=True)
+                    else:
+                        sorted_rules = p_rules.sort_values(by=['lift', 'confidence', 'support'], ascending=[False, False, False]).reset_index(drop=True)
+                        search_plan = st.text_input(
+                            "Cari Nama Produk pada Rekomendasi Produksi:",
+                            "",
+                            key=f"search_plan_key_{key_suffix}",
+                            help="Ketik nama produk untuk menyaring jadwal rekomendasi produksi."
+                        )
+
+                        filtered_plan_rules = []
+                        for idx_p, row_p in sorted_rules.iterrows():
+                            ant = ", ".join(sorted(list(row_p['antecedents']))) if isinstance(row_p['antecedents'], (set, frozenset, list)) else str(row_p['antecedents'])
+                            con = ", ".join(sorted(list(row_p['consequents']))) if isinstance(row_p['consequents'], (set, frozenset, list)) else str(row_p['consequents'])
+                            if search_plan:
+                                s_term = search_plan.strip().upper()
+                                if s_term not in ant.upper() and s_term not in con.upper():
+                                    continue
+                            filtered_plan_rules.append((idx_p, row_p, ant, con))
+
+                        if len(filtered_plan_rules) == 0:
+                            st.info(f" Tidak ditemukan rekomendasi produksi yang cocok dengan kata kunci pencarian: **'{search_plan}'**.")
+                        else:
+                            for idx_p, row_p, ant, con in filtered_plan_rules:
+                                conf_pct = row_p['confidence'] * 100
+                                conf_raw = row_p['confidence']
+                                lift_val = row_p['lift']
+                                sup_pct = row_p['support'] * 100
+
+                                if lift_val >= 10 and (conf_raw >= 0.80 or conf_pct >= 80):
+                                    priority_badge = " PRIORITAS UTAMA (SANGAT TINGGI)"
+                                    badge_bg = "#DC2626"
+                                    badge_color = "#FFFFFF"
+                                    border_color = "#DC2626"
+                                    card_bg = "#FEF2F2"
+                                elif lift_val >= 5 and (conf_raw >= 0.60 or conf_pct >= 60):
+                                    priority_badge = " PRIORITAS SEDANG"
+                                    badge_bg = "#D97706"
+                                    badge_color = "#FFFFFF"
+                                    border_color = "#D97706"
+                                    card_bg = "#FFFBEB"
+                                else:
+                                    priority_badge = " PRIORITAS STANDAR"
+                                    badge_bg = "#2563EB"
+                                    badge_color = "#FFFFFF"
+                                    border_color = "#2563EB"
+                                    card_bg = "#EFF6FF"
+
+                                st.markdown(f"""
+                                <div style="background-color: {card_bg}; border-left: 5px solid {border_color}; border: 1px solid #E2E8F0; padding: 1.1rem 1.25rem; border-radius: 10px; margin-bottom: 1rem;">
+                                    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom: 8px; flex-wrap:wrap; gap:8px;">
+                                        <h4 style="color:#1E293B; margin: 0; font-size:1rem; font-weight:700;"> PRODUKSI PRIORITAS #{idx_p+1}</h4>
+                                        <span style="background-color:{badge_bg}; color:{badge_color}; padding: 3px 10px; border-radius: 16px; font-weight:700; font-size:0.72rem; letter-spacing:0.4px;">
+                                            {priority_badge}
+                                        </span>
+                                    </div>
+                                    <p style="margin:2px 0; font-size:1rem; color:#1F2937;">
+                                        Apabila merencanakan produksi barang: <strong style="color:#0F766E;">[ {ant} ]</strong>, 
+                                        disarankan juga menjadwalkan produksi barang pendukung: <strong style="color:#B45309;">[ {con} ]</strong>.
+                                    </p>
+                                    <div style="margin-top:10px; display:flex; flex-wrap:wrap; gap:14px; font-size:0.85rem; color:#4B5563; background-color:rgba(255,255,255,0.85); padding:8px 12px; border-radius:8px; border:1px solid rgba(0,0,0,0.04);">
+                                        <span> Frekuensi Kemunculan Bersama: <strong>{sup_pct:.2f}%</strong></span>
+                                        <span> Kemungkinan Muncul Bersama: <strong>{conf_pct:.2f}%</strong></span>
+                                        <span> Kekuatan Hubungan: <strong>{lift_val:.3f}</strong></span>
+                                    </div>
+                                </div>
+                                """, unsafe_allow_html=True)
+
+            # Define the 3 Tabs for Periodic Navigation
+            tab_date_range, tab_months_select, tab_all_period = st.tabs([
+                "📅 Rentang Tanggal Kalender",
+                "🗓️ Pilihan Bulan Tertentu",
+                "🌐 Seluruh Transaksi"
+            ])
+
+            # TAB 1: Rentang Tanggal Kalender
+            with tab_date_range:
+                st.markdown("<p style='font-size:0.88rem; color:#475569; margin-bottom:12px;'>Pilih batas tanggal awal dan akhir kalender untuk memfilter data transaksi yang akan dimodelkan:</p>", unsafe_allow_html=True)
+                
+                # Show detected range badge without crashing min_value/max_value
+                st.markdown(f"""
+                <div style="background-color:#F8FAFC; border:1px solid #E2E8F0; border-radius:8px; padding:8px 12px; margin-bottom:14px; font-size:0.82rem; color:#64748B;">
+                    📅 <strong>Rentang Tanggal Terdeteksi pada Data:</strong> {dataset_min_date.strftime('%d/%m/%Y')} s.d. {dataset_max_date.strftime('%d/%m/%Y')}
+                </div>
+                """, unsafe_allow_html=True)
+
+                c_d1, c_d2 = st.columns(2)
+                with c_d1:
+                    start_date_input = st.date_input(
+                        "Tanggal Awal Transaksi:",
+                        value=dataset_min_date,
+                        key="dash_start_date",
+                        help="Pilih tanggal awal transaksi yang akan dianalisis."
+                    )
+                with c_d2:
+                    end_date_input = st.date_input(
+                        "Tanggal Akhir Transaksi:",
+                        value=dataset_max_date,
+                        key="dash_end_date",
+                        help="Pilih tanggal akhir transaksi yang akan dianalisis."
+                    )
+                    
+                if start_date_input > end_date_input:
+                    st.error("❌ Tanggal awal tidak boleh lebih besar dari tanggal akhir! Harap sesuaikan pilihan rentang tanggal Anda.")
+                else:
+                    # Filter based on parsed date, and gracefully fallback to month/year if exact day is unparsed
+                    def check_row_date_match(r, s_date, e_date):
+                        p_dt = r['Parsed_Date']
+                        if p_dt is not None:
+                            return s_date <= p_dt <= e_date
+                        m_val = r['Bulan_Num']
+                        y_val = r['Tahun']
+                        if pd.notna(m_val) and pd.notna(y_val) and isinstance(m_val, (int, float)) and isinstance(y_val, (int, float)):
+                            try:
+                                approx_dt = datetime.date(int(y_val), int(m_val), 1)
+                                start_mo = datetime.date(s_date.year, s_date.month, 1)
+                                end_mo = datetime.date(e_date.year, e_date.month, 28)
+                                return start_mo <= approx_dt <= end_mo
+                            except Exception:
+                                return False
+                        return False
+
+                    df_date_subset = df_dash_fpg[
+                        df_dash_fpg.apply(lambda r: check_row_date_match(r, start_date_input, end_date_input), axis=1)
+                    ].copy()
+                    
+                    if df_date_subset.empty:
+                        st.warning(f"⚠️ Tidak ada transaksi yang tercatat pada rentang tanggal **{start_date_input.strftime('%d/%m/%Y')}** s.d. **{end_date_input.strftime('%d/%m/%Y')}** di dalam dataset.")
+                    else:
+                        date_lbl = f"{start_date_input.strftime('%d/%m/%Y')} s.d. {end_date_input.strftime('%d/%m/%Y')}"
+                        st.success(f" Terfilter **{df_date_subset['No Invoice'].nunique():,} transaksi unik** ({df_date_subset.shape[0]:,} baris item) pada rentang **{date_lbl}**.")
+                        display_periodic_fpg_results(df_date_subset, date_lbl, "date_range")
+
+            # TAB 2: Pilihan Bulan Tertentu
+            with tab_months_select:
+                st.markdown("<p style='font-size:0.88rem; color:#475569; margin-bottom:12px;'>Pilih satu atau kombinasi beberapa bulan transaksi menggunakan multi-select:</p>", unsafe_allow_html=True)
+                
+                default_selection = [available_months_list[0]] if available_months_list else []
+                selected_months_dash = st.multiselect(
+                    "Pilih Bulan Transaksi:",
+                    options=available_months_list,
+                    default=default_selection,
+                    key="dash_selected_months",
+                    help="Anda dapat memilih satu atau menggabungkan beberapa bulan sekaligus."
+                )
+                
+                if not selected_months_dash:
+                    st.info("ℹ️ Silakan pilih minimal satu bulan transaksi pada daftar di atas.")
+                else:
+                    df_months_subset = df_dash_fpg[df_dash_fpg['Periode'].isin(selected_months_dash)].copy()
+                    if df_months_subset.empty:
+                        st.warning(f"⚠️ Tidak ada data transaksi yang ditemukan untuk bulan terpilih.")
+                    else:
+                        months_lbl = ", ".join(selected_months_dash)
+                        st.success(f" Terfilter **{df_months_subset['No Invoice'].nunique():,} transaksi unik** ({df_months_subset.shape[0]:,} baris item) untuk periode: **{months_lbl}**.")
+                        display_periodic_fpg_results(df_months_subset, months_lbl, "months_select")
+
+            # TAB 3: Seluruh Transaksi
+            with tab_all_period:
+                st.markdown("<p style='font-size:0.88rem; color:#475569; margin-bottom:12px;'>Menganalisis seluruh transaksi dalam dataset tanpa filter waktu:</p>", unsafe_allow_html=True)
+                st.success(f" Menganalisis **seluruh {df_dash_fpg['No Invoice'].nunique():,} transaksi unik** ({df_raw.shape[0]:,} baris data).")
+                display_periodic_fpg_results(df_dash_fpg, "Seluruh Transaksi", "all_tx")
 
             st.write("---")
 
