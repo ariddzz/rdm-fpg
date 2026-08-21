@@ -2545,9 +2545,9 @@ if files_to_process:
             # --- FITUR ANALISIS FP-GROWTH PERIODIK DI DASHBOARD ---
             st.markdown("""
             <div class="crisp-section" style="border-left-color: #3B82F6; margin-top: 1.5rem;">
-                <h3 style="margin-bottom: 4px; color: #1E293B;">🔍 Analisis Pola FP-Growth Berdasarkan Periode Waktu</h3>
+                <h3 style="margin-bottom: 4px; color: #1E293B;"> Analisis Pola FP-Growth Berdasarkan Periode Waktu</h3>
                 <p style="color:#64748B; margin: 0; font-size:0.9rem;">
-                    Eksplorasi aturan asosiasi produk dan rekomendasi produksi untuk periode transaksi tertentu. Parameter pemodelan (Support, Confidence, dan Delimiter) tersinkronisasi otomatis langsung dengan panel pengaturan di sidebar sebelah kiri.
+                    Aturan asosiasi produk dan rekomendasi produksi untuk periode transaksi tertentu. Parameter pemodelan (Support, Confidence, dan Delimiter) tersinkronisasi otomatis langsung dengan panel pengaturan di sidebar sebelah kiri.
                 </p>
             </div>
             """, unsafe_allow_html=True)
@@ -2555,7 +2555,7 @@ if files_to_process:
             # Parameter status badge
             st.markdown(f"""
             <div style="background-color:#F8FAFC; border:1px solid #E2E8F0; border-radius:10px; padding:10px 16px; margin-bottom:16px; font-size:0.84rem; color:#475569; display:flex; flex-wrap:wrap; gap:16px; align-items:center;">
-                <div><strong style="color:#1E293B;">⚡ Parameter Sidebar Aktif:</strong></div>
+                <div><strong style="color:#1E293B;"> Parameter Sidebar Aktif:</strong></div>
                 <div>Min. Support: <span style="background:#EFF6FF; color:#2563EB; font-weight:600; padding:2px 8px; border-radius:6px;">{min_support:.3f} ({min_support*100:.1f}%)</span></div>
                 <div>Min. Confidence: <span style="background:#ECFDF5; color:#059669; font-weight:600; padding:2px 8px; border-radius:6px;">{min_confidence:.2f} ({min_confidence*100:.0f}%)</span></div>
                 <div>Pemisah Item: <span style="background:#FDF2F8; color:#DB2777; font-weight:600; padding:2px 8px; border-radius:6px;">'{selected_delim}'</span></div>
@@ -2970,9 +2970,9 @@ if files_to_process:
 
             # Define the 3 Tabs for Periodic Navigation
             tab_date_range, tab_months_select, tab_all_period = st.tabs([
-                "📅 Rentang Tanggal Kalender",
-                "🗓️ Pilihan Bulan Tertentu",
-                "🌐 Seluruh Transaksi"
+                "Rentang Tanggal Kalender",
+                "Pilihan Bulan Tertentu",
+                "Seluruh Transaksi"
             ])
 
             # TAB 1: Rentang Tanggal Kalender
