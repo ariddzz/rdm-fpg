@@ -2472,16 +2472,59 @@ if files_to_process:
 
             # 2. Charts
             chart_col1, chart_col2 = st.columns(2)
+
             with chart_col1:
                 st.write(" **Tren Jumlah Transaksi per Bulan berdasarkan No Invoice**")
+
                 if not valid_dates_group.empty:
-                    trend_data = valid_dates_group.groupby(['Tahun', 'Bulan_Num', 'Periode'])['No Invoice'].nunique().reset_index()
-                    trend_data = trend_data.sort_values(by=['Tahun', 'Bulan_Num'])
+
+                    # Data transaksi per bulan
+                    trend_data = (
+                        valid_dates_group
+                        .groupby(
+                            ['Tahun', 'Bulan_Num', 'Periode']
+                        )['No Invoice']
+                        .nunique()
+                        .reset_index()
+                    )
+
+                    # Urutkan berdasarkan tahun dan nomor bulan
+                    trend_data = (
+                        trend_data
+                        .sort_values(
+                            by=['Tahun', 'Bulan_Num'],
+                            ascending=[True, True]
+                        )
+                        .reset_index(drop=True)
+                    )
+
+                    # Simpan urutan periode sesuai kronologi
+                    periode_order = trend_data['Periode'].tolist()
+
+                    # Data untuk chart
                     trend_chart_data = pd.DataFrame({
                         'Periode': trend_data['Periode'],
                         'Jumlah Transaksi': trend_data['No Invoice']
-                    }).set_index('Periode')
-                    st.line_chart(trend_chart_data, color="#2563EB")
+                    })
+
+                    # Pastikan urutan periode mengikuti tahun dan bulan
+                    trend_chart_data['Periode'] = pd.Categorical(
+                        trend_chart_data['Periode'],
+                        categories=periode_order,
+                        ordered=True
+                    )
+
+                    trend_chart_data = (
+                        trend_chart_data
+                        .sort_values('Periode')
+                        .set_index('Periode')
+                    )
+
+                    # Line chart
+                    st.line_chart(
+                        trend_chart_data,
+                        color="#2563EB"
+                    )
                     
                     # Dynamic insights for line chart
                     mean_tx = trend_data['No Invoice'].mean()
@@ -2499,8 +2542,8 @@ if files_to_process:
                     st.info(" Data waktu tidak terdeteksi dari format nomor invoice.")
 
             with chart_col2:
-                st.write(f" **Produk Terlaris ({selected_period})**")
-                top_items_filtered = df_filtered_items['Item_List'].value_counts().head(10).reset_index()
+                st.write(f" **Top 10 Produk Terlaris ({selected_period})**")
+                top_items_filtered = df_filtered_items['Item_List'].value_counts().head(10).sort_values(ascending=True).reset_index()
                 top_items_filtered.columns = ['Nama Produk', 'Jumlah Terjual']
                 if not top_items_filtered.empty:
                     st.bar_chart(top_items_filtered.set_index('Nama Produk'), color="#10B981")
@@ -3060,7 +3103,7 @@ if files_to_process:
             # TAB 3: Seluruh Transaksi
             with tab_all_period:
                 st.markdown("<p style='font-size:0.88rem; color:#475569; margin-bottom:12px;'>Menganalisis seluruh transaksi dalam dataset tanpa filter waktu:</p>", unsafe_allow_html=True)
-                st.success(f" Menganalisis **seluruh {df_dash_fpg['No Invoice'].nunique():,} transaksi unik** ({df_raw.shape[0]:,} baris data).")
+                st.success(f" Menganalisis **seluruh {total_uniques:,} transaksi unik** " f"({df_raw.shape[0]:,} baris data).")
                 display_periodic_fpg_results(df_dash_fpg, "Seluruh Transaksi", "all_tx")
 
             st.write("---")
